@@ -7,10 +7,14 @@ import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.util.AttributeSet
 import android.util.Xml
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import androidx.core.graphics.PathParser
 import org.xmlpull.v1.XmlPullParser
@@ -19,25 +23,69 @@ import java.util.Locale
 import kotlin.math.min
 
 private data class ViewGradStop(val offset: Float, val color: Int)
-private data class ViewGradSpec(
+
+private class ViewGradSpec(
     val id: String? = null,
-    val startX: Float,
-    val startY: Float,
-    val endX: Float,
-    val endY: Float,
+    val isRadial: Boolean = false,
+    val startX: Float = 0f,
+    val startY: Float = 0f,
+    val endX: Float = 0f,
+    val endY: Float = 0f,
+    val centerX: Float = 0f,
+    val centerY: Float = 0f,
+    val radius: Float = 1f,
+    val gradMatrix: Matrix? = null,
     val stops: List<ViewGradStop>
-)
+) {
+    val shader: Shader? = if (stops.size >= 2) {
+        val colors = stops.map { it.color }.toIntArray()
+        val positions = stops.map { it.offset }.toFloatArray()
+        val s: Shader = if (isRadial) {
+            RadialGradient(
+                centerX,
+                centerY,
+                radius.coerceAtLeast(0.0001f),
+                colors,
+                positions,
+                Shader.TileMode.CLAMP
+            )
+        } else {
+            LinearGradient(
+                startX,
+                startY,
+                endX,
+                endY,
+                colors,
+                positions,
+                Shader.TileMode.CLAMP
+            )
+        }
+        if (gradMatrix != null && !gradMatrix.isIdentity) {
+            s.setLocalMatrix(gradMatrix)
+        }
+        s
+    } else {
+        null
+    }
+}
+
 private data class ViewPathItem(
     val path: Path,
     val fillColor: Int?,
     val fillGradient: ViewGradSpec?,
     val strokeColor: Int?,
-    val strokeWidth: Float
+    val strokeWidth: Float,
+    val strokeCap: Paint.Cap = Paint.Cap.ROUND,
+    val strokeJoin: Paint.Join = Paint.Join.ROUND
 )
+
 private data class GroupStyleState(
     val fill: String?,
     val stroke: String?,
     val strokeWidth: Float?,
+    val strokeCap: Paint.Cap?,
+    val strokeJoin: Paint.Join?,
+    val opacity: Float,
     val matrix: Matrix
 )
 
@@ -52,6 +100,47 @@ class VectorPreviewView @JvmOverloads constructor(
     private var viewportHeight = 24f
     private val items = mutableListOf<ViewPathItem>()
     private var errorMessage: String? = null
+
+    private var userScale = 1.0f
+    private val minUserScale = 0.05f
+    private val maxUserScale = 12.0f
+    private var panX = 0f
+    private var panY = 0f
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
+
+    private val scaleDetector = ScaleGestureDetector(
+        context,
+        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val prevScale = userScale
+                val nextScale = (userScale * detector.scaleFactor).coerceIn(minUserScale, maxUserScale)
+                val factor = nextScale / prevScale
+
+                val cx = width / 2f
+                val cy = height / 2f
+                val fx = detector.focusX - cx - panX
+                val fy = detector.focusY - cy - panY
+                panX -= fx * (factor - 1f)
+                panY -= fy * (factor - 1f)
+
+                userScale = nextScale
+                invalidate()
+                return true
+            }
+        }
+    )
+
+    private val gestureDetector = GestureDetector(
+        context,
+        object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                resetZoom()
+                return true
+            }
+        }
+    )
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -69,6 +158,71 @@ class VectorPreviewView @JvmOverloads constructor(
         textAlign = Paint.Align.CENTER
     }
 
+    fun zoomIn() {
+        userScale = (userScale * 1.25f).coerceIn(minUserScale, maxUserScale)
+        invalidate()
+    }
+
+    fun zoomOut() {
+        userScale = (userScale / 1.25f).coerceIn(minUserScale, maxUserScale)
+        invalidate()
+    }
+
+    fun resetZoom() {
+        userScale = 1.0f
+        panX = 0f
+        panY = 0f
+        invalidate()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (items.isEmpty() && errorMessage == null) return super.onTouchEvent(event)
+
+        gestureDetector.onTouchEvent(event)
+        scaleDetector.onTouchEvent(event)
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                lastTouchX = event.x
+                lastTouchY = event.y
+                activePointerId = event.getPointerId(0)
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (!scaleDetector.isInProgress) {
+                    val pointerIndex = event.findPointerIndex(activePointerId)
+                    if (pointerIndex != -1) {
+                        val x = event.getX(pointerIndex)
+                        val y = event.getY(pointerIndex)
+                        panX += (x - lastTouchX)
+                        panY += (y - lastTouchY)
+                        lastTouchX = x
+                        lastTouchY = y
+                        invalidate()
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                val pointerIndex = event.actionIndex
+                val pointerId = event.getPointerId(pointerIndex)
+                if (pointerId == activePointerId) {
+                    val newPointerIndex = if (pointerIndex == 0) 1 else 0
+                    lastTouchX = event.getX(newPointerIndex)
+                    lastTouchY = event.getY(newPointerIndex)
+                    activePointerId = event.getPointerId(newPointerIndex)
+                }
+            }
+        }
+        return true
+    }
+
     fun renderVectorXml(xmlContent: String) {
         items.clear()
         errorMessage = null
@@ -78,13 +232,31 @@ class VectorPreviewView @JvmOverloads constructor(
         viewportHeight = 24f
 
         if (xmlContent.isBlank()) {
-            invalidate()
+            setLayerType(LAYER_TYPE_NONE, null)
+            resetZoom()
             return
         }
 
+        if (xmlContent.length > 100_000) {
+            setLayerType(LAYER_TYPE_SOFTWARE, null)
+        } else {
+            setLayerType(LAYER_TYPE_NONE, null)
+        }
+
         try {
-            val defsGradients = parseSvgDefsGradients(xmlContent)
-            val cssClasses = parseSvgStyleClasses(xmlContent)
+            val cssClasses = if (xmlContent.contains("<style", ignoreCase = true)) {
+                parseSvgStyleClasses(xmlContent)
+            } else {
+                emptyMap()
+            }
+            val defsGradients = if (
+                xmlContent.contains("linearGradient", ignoreCase = true) ||
+                xmlContent.contains("radialGradient", ignoreCase = true)
+            ) {
+                parseSvgDefsGradients(xmlContent)
+            } else {
+                emptyMap()
+            }
 
             val parser = Xml.newPullParser()
             parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
@@ -99,34 +271,52 @@ class VectorPreviewView @JvmOverloads constructor(
             var currentFillGradient: ViewGradSpec? = null
             var currentStrokeColor: Int? = null
             var currentStrokeWidth = 1f
+            var currentStrokeCap = Paint.Cap.ROUND
+            var currentStrokeJoin = Paint.Join.ROUND
             var insideFillAttr = false
 
             var inGradient = false
+            var gradIsRadial = false
             var gradStartX = 0f
             var gradStartY = 0f
             var gradEndX = 0f
             var gradEndY = 0f
+            var gradCenterX = 0f
+            var gradCenterY = 0f
+            var gradRadius = 1f
             val gradStops = mutableListOf<ViewGradStop>()
 
             fun finalizeCurrentPath() {
                 val p = currentPath ?: return
                 val finalGrad = if (gradStops.isNotEmpty()) {
                     ViewGradSpec(
+                        isRadial = gradIsRadial,
                         startX = gradStartX,
                         startY = gradStartY,
                         endX = gradEndX,
                         endY = gradEndY,
+                        centerX = gradCenterX,
+                        centerY = gradCenterY,
+                        radius = gradRadius,
                         stops = gradStops.sortedBy { it.offset }.toList()
                     )
                 } else currentFillGradient
 
+                val fallbackColor = if (finalGrad != null && finalGrad.shader == null) {
+                    finalGrad.stops.firstOrNull()?.color
+                } else {
+                    currentFillColor
+                }
+
                 items.add(
                     ViewPathItem(
                         path = p,
-                        fillColor = if (finalGrad == null) currentFillColor else null,
-                        fillGradient = finalGrad,
+                        fillColor = if (finalGrad?.shader == null) fallbackColor else null,
+                        fillGradient = if (finalGrad?.shader != null) finalGrad else null,
                         strokeColor = currentStrokeColor,
-                        strokeWidth = currentStrokeWidth
+                        strokeWidth = currentStrokeWidth,
+                        strokeCap = currentStrokeCap,
+                        strokeJoin = currentStrokeJoin
                     )
                 )
 
@@ -135,8 +325,11 @@ class VectorPreviewView @JvmOverloads constructor(
                 currentFillGradient = null
                 currentStrokeColor = null
                 currentStrokeWidth = 1f
+                currentStrokeCap = Paint.Cap.ROUND
+                currentStrokeJoin = Paint.Join.ROUND
                 insideFillAttr = false
                 inGradient = false
+                gradIsRadial = false
                 gradStops.clear()
             }
 
@@ -159,6 +352,28 @@ class VectorPreviewView @JvmOverloads constructor(
                     if (g.strokeWidth != null) return g.strokeWidth
                 }
                 return 1f
+            }
+
+            fun inheritedStrokeCap(): Paint.Cap {
+                for (g in groupStack.asReversed()) {
+                    if (g.strokeCap != null) return g.strokeCap
+                }
+                return Paint.Cap.ROUND
+            }
+
+            fun inheritedStrokeJoin(): Paint.Join {
+                for (g in groupStack.asReversed()) {
+                    if (g.strokeJoin != null) return g.strokeJoin
+                }
+                return Paint.Join.ROUND
+            }
+
+            fun inheritedOpacity(): Float {
+                var combined = 1f
+                for (g in groupStack) {
+                    combined *= g.opacity
+                }
+                return combined.coerceIn(0f, 1f)
             }
 
             fun inheritedMatrix(): Matrix {
@@ -186,14 +401,14 @@ class VectorPreviewView @JvmOverloads constructor(
 
                 val classAttr = parser.getAttributeValue(null, "class").orEmpty()
                 val mergedClassStyles = mutableMapOf<String, String>()
-                if (classAttr.isNotBlank()) {
+                if (classAttr.isNotBlank() && cssClasses.isNotEmpty()) {
                     classAttr.trim().split(Regex("\\s+")).forEach { cls ->
                         cssClasses[cls]?.let { mergedClassStyles.putAll(it) }
                     }
                 }
 
                 val inlineStyleMap = parseStyle(parser.getAttributeValue(null, "style"))
-                val styleMap = mergedClassStyles + inlineStyleMap
+                val styleMap = if (mergedClassStyles.isEmpty()) inlineStyleMap else (mergedClassStyles + inlineStyleMap)
 
                 val fillTypeAttr = parser.getAttributeValue(null, "fillType")
                     ?: parser.getAttributeValue(null, "fill-rule")
@@ -207,6 +422,25 @@ class VectorPreviewView @JvmOverloads constructor(
                     Path.FillType.WINDING
                 }
 
+                val selfOpacity = (
+                    parser.getAttributeValue(null, "opacity")
+                        ?: styleMap["opacity"]
+                    )?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 1f
+
+                val totalOpacity = (inheritedOpacity() * selfOpacity).coerceIn(0f, 1f)
+
+                val fillOpacity = ((
+                    parser.getAttributeValue(null, "fill-opacity")
+                        ?: parser.getAttributeValue(null, "fillAlpha")
+                        ?: styleMap["fill-opacity"]
+                    )?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 1f) * totalOpacity
+
+                val strokeOpacity = ((
+                    parser.getAttributeValue(null, "stroke-opacity")
+                        ?: parser.getAttributeValue(null, "strokeAlpha")
+                        ?: styleMap["stroke-opacity"]
+                    )?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 1f) * totalOpacity
+
                 val rawFill = (
                     parser.getAttributeValue(null, "fillColor")
                         ?: parser.getAttributeValue(null, "fill")
@@ -216,13 +450,32 @@ class VectorPreviewView @JvmOverloads constructor(
 
                 val gradId = extractUrlId(rawFill)
                 if (gradId != null && defsGradients.containsKey(gradId)) {
-                    currentFillGradient = defsGradients[gradId]
+                    val baseGrad = defsGradients[gradId]!!
+                    currentFillGradient = if (fillOpacity < 0.999f) {
+                        ViewGradSpec(
+                            id = baseGrad.id,
+                            isRadial = baseGrad.isRadial,
+                            startX = baseGrad.startX,
+                            startY = baseGrad.startY,
+                            endX = baseGrad.endX,
+                            endY = baseGrad.endY,
+                            centerX = baseGrad.centerX,
+                            centerY = baseGrad.centerY,
+                            radius = baseGrad.radius,
+                            gradMatrix = baseGrad.gradMatrix,
+                            stops = baseGrad.stops.map { stop ->
+                                stop.copy(color = applyOpacity(stop.color, fillOpacity))
+                            }
+                        )
+                    } else {
+                        baseGrad
+                    }
                     currentFillColor = null
                 } else if (rawFill == null && isSvgDocument) {
-                    currentFillColor = Color.BLACK
+                    currentFillColor = applyOpacity(Color.BLACK, fillOpacity)
                     currentFillGradient = null
                 } else {
-                    currentFillColor = parseColorSafe(rawFill)
+                    currentFillColor = parseColorSafe(rawFill, isSvgDocument)?.let { applyOpacity(it, fillOpacity) }
                     currentFillGradient = null
                 }
 
@@ -232,14 +485,22 @@ class VectorPreviewView @JvmOverloads constructor(
                         ?: styleMap["stroke"]
                         ?: inheritedStroke()
                     )?.trim()
-                currentStrokeColor = parseColorSafe(rawStroke)
+                currentStrokeColor = parseColorSafe(rawStroke, isSvgDocument)?.let { applyOpacity(it, strokeOpacity) }
 
                 val rawStrokeWidth = (
                     parser.getAttributeValue(null, "strokeWidth")
                         ?: parser.getAttributeValue(null, "stroke-width")
                         ?: styleMap["stroke-width"]
-                    )?.replace("px", "")?.toFloatOrNull()
+                    )?.replace(Regex("[a-zA-Z%]+$"), "")?.trim()?.toFloatOrNull()
                 currentStrokeWidth = rawStrokeWidth ?: inheritedStrokeWidth()
+
+                val capRaw = parser.getAttributeValue(null, "strokeLineCap")
+                    ?: styleMap["stroke-linecap"]
+                currentStrokeCap = parseStrokeCap(capRaw) ?: inheritedStrokeCap()
+
+                val joinRaw = parser.getAttributeValue(null, "strokeLineJoin")
+                    ?: styleMap["stroke-linejoin"]
+                currentStrokeJoin = parseStrokeJoin(joinRaw) ?: inheritedStrokeJoin()
 
                 currentPath = path
             }
@@ -271,8 +532,14 @@ class VectorPreviewView @JvmOverloads constructor(
                                 } else {
                                     viewportX = 0f
                                     viewportY = 0f
-                                    viewportWidth = (parser.getAttributeValue(null, "width")?.replace("px", "")?.toFloatOrNull() ?: 24f).coerceAtLeast(1f)
-                                    viewportHeight = (parser.getAttributeValue(null, "height")?.replace("px", "")?.toFloatOrNull() ?: 24f).coerceAtLeast(1f)
+                                    viewportWidth = (parser.getAttributeValue(null, "width")
+                                        ?.replace(Regex("[a-zA-Z%]+$"), "")
+                                        ?.trim()
+                                        ?.toFloatOrNull() ?: 24f).coerceAtLeast(1f)
+                                    viewportHeight = (parser.getAttributeValue(null, "height")
+                                        ?.replace(Regex("[a-zA-Z%]+$"), "")
+                                        ?.trim()
+                                        ?.toFloatOrNull() ?: 24f).coerceAtLeast(1f)
                                 }
                             }
                             "g", "group" -> {
@@ -303,12 +570,20 @@ class VectorPreviewView @JvmOverloads constructor(
                                         groupMatrix.preScale(scaleX, scaleY, pivotX, pivotY)
                                     }
 
+                                    val gOpacity = (
+                                        parser.getAttributeValue(null, "opacity")
+                                            ?: styleMap["opacity"]
+                                        )?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 1f
+
                                     groupStack.addLast(
                                         GroupStyleState(
                                             fill = parser.getAttributeValue(null, "fill") ?: styleMap["fill"],
                                             stroke = parser.getAttributeValue(null, "stroke") ?: styleMap["stroke"],
                                             strokeWidth = (parser.getAttributeValue(null, "stroke-width") ?: styleMap["stroke-width"])
-                                                ?.replace("px", "")?.toFloatOrNull(),
+                                                ?.replace(Regex("[a-zA-Z%]+$"), "")?.trim()?.toFloatOrNull(),
+                                            strokeCap = parseStrokeCap(styleMap["stroke-linecap"]),
+                                            strokeJoin = parseStrokeJoin(styleMap["stroke-linejoin"]),
+                                            opacity = gOpacity,
                                             matrix = groupMatrix
                                         )
                                     )
@@ -319,7 +594,14 @@ class VectorPreviewView @JvmOverloads constructor(
                                     val d = parser.getAttributeValue(null, "pathData")
                                         ?: parser.getAttributeValue(null, "d")
                                     if (!d.isNullOrBlank()) {
-                                        startShapePath(PathParser.createPathFromPathData(d))
+                                        val parsedPath = try {
+                                            PathParser.createPathFromPathData(d)
+                                        } catch (_: Throwable) {
+                                            null
+                                        }
+                                        if (parsedPath != null) {
+                                            startShapePath(parsedPath)
+                                        }
                                     }
                                 }
                             }
@@ -409,18 +691,23 @@ class VectorPreviewView @JvmOverloads constructor(
                             "gradient" -> {
                                 if (insideFillAttr) {
                                     inGradient = true
+                                    val gType = parser.getAttributeValue(null, "type")?.trim()?.lowercase(Locale.US)
+                                    gradIsRadial = (gType == "radial")
                                     gradStartX = parser.getAttributeValue(null, "startX")?.toFloatOrNull() ?: 0f
                                     gradStartY = parser.getAttributeValue(null, "startY")?.toFloatOrNull() ?: 0f
                                     gradEndX = parser.getAttributeValue(null, "endX")?.toFloatOrNull() ?: viewportWidth
                                     gradEndY = parser.getAttributeValue(null, "endY")?.toFloatOrNull() ?: viewportHeight
+                                    gradCenterX = parser.getAttributeValue(null, "centerX")?.toFloatOrNull() ?: 0f
+                                    gradCenterY = parser.getAttributeValue(null, "centerY")?.toFloatOrNull() ?: 0f
+                                    gradRadius = parser.getAttributeValue(null, "gradientRadius")?.toFloatOrNull() ?: 1f
                                     gradStops.clear()
                                 }
                             }
                             "item" -> {
                                 if (inGradient) {
-                                    val itemColor = parseColorSafe(parser.getAttributeValue(null, "color"))
+                                    val itemColor = parseColorSafe(parser.getAttributeValue(null, "color"), isSvgDocument)
                                     val offRaw = parser.getAttributeValue(null, "offset")?.toFloatOrNull()
-                                        ?: gradStops.size.toFloat()
+                                        ?: if (gradStops.isEmpty()) 0f else 1f
                                     if (itemColor != null) {
                                         gradStops.add(ViewGradStop(offRaw.coerceIn(0f, 1f), itemColor))
                                     }
@@ -453,11 +740,32 @@ class VectorPreviewView @JvmOverloads constructor(
             if (items.isEmpty()) {
                 errorMessage = "রেন্ডার করার মতো কোনো SVG/Vector শেপ পাওয়া যায়নি"
             }
-        } catch (_: Throwable) {
-            errorMessage = "SVG/XML পার্স ত্রুটি"
+        } catch (_: OutOfMemoryError) {
+            items.clear()
+            errorMessage = "ফাইলটি মেমোরি সীমার চেয়ে বড়"
+        } catch (e: Throwable) {
+            errorMessage = "ত্রুটি: ${e.message ?: "SVG/XML পার্স করা যায়নি"}"
         }
 
         invalidate()
+    }
+
+    private fun parseStrokeCap(raw: String?): Paint.Cap? {
+        return when (raw?.trim()?.lowercase(Locale.US)) {
+            "butt" -> Paint.Cap.BUTT
+            "square" -> Paint.Cap.SQUARE
+            "round" -> Paint.Cap.ROUND
+            else -> null
+        }
+    }
+
+    private fun parseStrokeJoin(raw: String?): Paint.Join? {
+        return when (raw?.trim()?.lowercase(Locale.US)) {
+            "miter" -> Paint.Join.MITER
+            "bevel" -> Paint.Join.BEVEL
+            "round" -> Paint.Join.ROUND
+            else -> null
+        }
     }
 
     private fun parseSvgStyleClasses(xmlContent: String): Map<String, Map<String, String>> {
@@ -490,6 +798,17 @@ class VectorPreviewView @JvmOverloads constructor(
 
             val step = Matrix()
             when (fnName) {
+                "matrix" -> {
+                    if (args.size >= 6) {
+                        step.setValues(
+                            floatArrayOf(
+                                args[0], args[2], args[4],
+                                args[1], args[3], args[5],
+                                0f, 0f, 1f
+                            )
+                        )
+                    }
+                }
                 "translate" -> {
                     if (args.isNotEmpty()) {
                         val tx = args[0]
@@ -530,42 +849,77 @@ class VectorPreviewView @JvmOverloads constructor(
             parser.setInput(StringReader(xmlContent))
 
             var gradId: String? = null
+            var isRadial = false
             var x1 = 0f
             var y1 = 0f
             var x2 = viewportWidth
             var y2 = viewportHeight
+            var cx = 0f
+            var cy = 0f
+            var r = 1f
+            var gradMatrix: Matrix? = null
             val stops = mutableListOf<ViewGradStop>()
 
             var eventType = parser.eventType
             while (eventType != XmlPullParser.END_DOCUMENT) {
                 when (eventType) {
                     XmlPullParser.START_TAG -> {
-                        if (parser.name == "linearGradient") {
+                        if (parser.name == "linearGradient" || parser.name == "radialGradient") {
                             gradId = parser.getAttributeValue(null, "id")
-                            x1 = parser.getAttributeValue(null, "x1")?.removeSuffix("%")?.toFloatOrNull() ?: 0f
-                            y1 = parser.getAttributeValue(null, "y1")?.removeSuffix("%")?.toFloatOrNull() ?: 0f
-                            x2 = parser.getAttributeValue(null, "x2")?.removeSuffix("%")?.toFloatOrNull() ?: viewportWidth
-                            y2 = parser.getAttributeValue(null, "y2")?.removeSuffix("%")?.toFloatOrNull() ?: viewportHeight
+                            isRadial = (parser.name == "radialGradient")
+                            val gTransform = parser.getAttributeValue(null, "gradientTransform")
+                            gradMatrix = if (!gTransform.isNullOrBlank()) parseSvgTransform(gTransform) else null
+
+                            if (isRadial) {
+                                cx = parser.getAttributeValue(null, "cx")?.removeSuffix("%")?.toFloatOrNull() ?: 0f
+                                cy = parser.getAttributeValue(null, "cy")?.removeSuffix("%")?.toFloatOrNull() ?: 0f
+                                r = parser.getAttributeValue(null, "r")?.removeSuffix("%")?.toFloatOrNull() ?: 1f
+                            } else {
+                                x1 = parser.getAttributeValue(null, "x1")?.removeSuffix("%")?.toFloatOrNull() ?: 0f
+                                y1 = parser.getAttributeValue(null, "y1")?.removeSuffix("%")?.toFloatOrNull() ?: 0f
+                                x2 = parser.getAttributeValue(null, "x2")?.removeSuffix("%")?.toFloatOrNull() ?: viewportWidth
+                                y2 = parser.getAttributeValue(null, "y2")?.removeSuffix("%")?.toFloatOrNull() ?: viewportHeight
+                            }
                             stops.clear()
                         } else if (parser.name == "stop" && gradId != null) {
                             val styleMap = parseStyle(parser.getAttributeValue(null, "style"))
-                            val c = parseColorSafe(parser.getAttributeValue(null, "stop-color") ?: styleMap["stop-color"])
+                            val baseColor = parseColorSafe(
+                                parser.getAttributeValue(null, "stop-color") ?: styleMap["stop-color"],
+                                isSvg = true
+                            )
+                            val stopOpacity = (
+                                parser.getAttributeValue(null, "stop-opacity")
+                                    ?: styleMap["stop-opacity"]
+                                )?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 1f
+
                             val offRaw = (parser.getAttributeValue(null, "offset") ?: styleMap["offset"])
                                 ?.removeSuffix("%")?.toFloatOrNull()
                             val offset = when {
-                                offRaw == null -> stops.size.toFloat()
+                                offRaw == null -> if (stops.isEmpty()) 0f else 1f
                                 offRaw > 1f -> offRaw / 100f
                                 else -> offRaw
                             }
-                            if (c != null) {
-                                stops.add(ViewGradStop(offset.coerceIn(0f, 1f), c))
+                            if (baseColor != null) {
+                                stops.add(ViewGradStop(offset.coerceIn(0f, 1f), applyOpacity(baseColor, stopOpacity)))
                             }
                         }
                     }
                     XmlPullParser.END_TAG -> {
-                        if (parser.name == "linearGradient") {
+                        if (parser.name == "linearGradient" || parser.name == "radialGradient") {
                             if (!gradId.isNullOrBlank() && stops.isNotEmpty()) {
-                                result[gradId] = ViewGradSpec(gradId, x1, y1, x2, y2, stops.sortedBy { it.offset })
+                                result[gradId] = ViewGradSpec(
+                                    id = gradId,
+                                    isRadial = isRadial,
+                                    startX = x1,
+                                    startY = y1,
+                                    endX = x2,
+                                    endY = y2,
+                                    centerX = cx,
+                                    centerY = cy,
+                                    radius = r,
+                                    gradMatrix = gradMatrix,
+                                    stops = stops.sortedBy { it.offset }
+                                )
                             }
                             gradId = null
                         }
@@ -595,16 +949,33 @@ class VectorPreviewView @JvmOverloads constructor(
         return Regex("""url\(\s*#([^)\s]+)\s*\)""").find(raw)?.groupValues?.getOrNull(1)
     }
 
-    private fun parseColorSafe(colorStr: String?): Int? {
+    private fun applyOpacity(color: Int, opacity: Float): Int {
+        if (opacity >= 0.999f) return color
+        val baseAlpha = Color.alpha(color)
+        val finalAlpha = (baseAlpha * opacity).toInt().coerceIn(0, 255)
+        return Color.argb(finalAlpha, Color.red(color), Color.green(color), Color.blue(color))
+    }
+
+    private fun parseColorSafe(colorStr: String?, isSvg: Boolean = false): Int? {
         if (colorStr.isNullOrBlank()) return null
         val t = colorStr.trim().lowercase(Locale.US)
         if (t == "none" || t == "transparent") return null
+
         if (t.startsWith("#")) {
             val hex = t.removePrefix("#")
             val normalized = when (hex.length) {
                 3 -> "#FF${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}"
+                4 -> if (isSvg) {
+                    "#${hex[3]}${hex[3]}${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}"
+                } else {
+                    "#${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}"
+                }
                 6 -> "#FF$hex"
-                8 -> "#$hex"
+                8 -> if (isSvg) {
+                    "#${hex.substring(6, 8)}${hex.substring(0, 6)}"
+                } else {
+                    "#$hex"
+                }
                 else -> return null
             }
             return try {
@@ -613,6 +984,38 @@ class VectorPreviewView @JvmOverloads constructor(
                 null
             }
         }
+
+        if (t.startsWith("rgb(") || t.startsWith("rgba(")) {
+            val inner = t.substringAfter("(").substringBeforeLast(")")
+            val parts = inner.split(Regex("[\\s,/]+")).filter { it.isNotBlank() }
+            if (parts.size >= 3) {
+                fun parseRgbChannel(token: String): Int? {
+                    return if (token.endsWith("%")) {
+                        val pct = token.removeSuffix("%").toFloatOrNull() ?: return null
+                        ((pct / 100f) * 255f).toInt().coerceIn(0, 255)
+                    } else {
+                        token.toFloatOrNull()?.toInt()?.coerceIn(0, 255)
+                    }
+                }
+                val r = parseRgbChannel(parts[0]) ?: return null
+                val g = parseRgbChannel(parts[1]) ?: return null
+                val b = parseRgbChannel(parts[2]) ?: return null
+                val a = if (parts.size >= 4) {
+                    val aToken = parts[3]
+                    if (aToken.endsWith("%")) {
+                        val pct = aToken.removeSuffix("%").toFloatOrNull() ?: 100f
+                        ((pct / 100f) * 255f).toInt().coerceIn(0, 255)
+                    } else {
+                        val f = aToken.toFloatOrNull() ?: 1f
+                        if (f <= 1f) (f * 255f).toInt().coerceIn(0, 255) else f.toInt().coerceIn(0, 255)
+                    }
+                } else {
+                    255
+                }
+                return Color.argb(a, r, g, b)
+            }
+        }
+
         return when (t) {
             "black" -> Color.BLACK
             "white" -> Color.WHITE
@@ -620,6 +1023,9 @@ class VectorPreviewView @JvmOverloads constructor(
             "green" -> Color.GREEN
             "blue" -> Color.BLUE
             "yellow" -> Color.YELLOW
+            "cyan" -> Color.CYAN
+            "magenta" -> Color.MAGENTA
+            "gray", "grey" -> Color.GRAY
             else -> null
         }
     }
@@ -638,23 +1044,21 @@ class VectorPreviewView @JvmOverloads constructor(
         val availW = (width - padding * 2).coerceAtLeast(1f)
         val availH = (height - padding * 2).coerceAtLeast(1f)
 
-        val scale = min(availW / viewportWidth, availH / viewportHeight)
-        val dx = (width - viewportWidth * scale) / 2f - viewportX * scale
-        val dy = (height - viewportHeight * scale) / 2f - viewportY * scale
+        val baseScale = min(availW / viewportWidth, availH / viewportHeight)
+        val dx = (width - viewportWidth * baseScale) / 2f - viewportX * baseScale
+        val dy = (height - viewportHeight * baseScale) / 2f - viewportY * baseScale
 
         canvas.save()
+        canvas.translate(panX, panY)
+        canvas.scale(userScale, userScale, width / 2f, height / 2f)
+
         canvas.translate(dx, dy)
-        canvas.scale(scale, scale)
+        canvas.scale(baseScale, baseScale)
 
         for (item in items) {
-            if (item.fillGradient != null) {
-                val g = item.fillGradient
-                fillPaint.shader = LinearGradient(
-                    g.startX, g.startY, g.endX, g.endY,
-                    g.stops.map { it.color }.toIntArray(),
-                    g.stops.map { it.offset }.toFloatArray(),
-                    Shader.TileMode.CLAMP
-                )
+            val gradShader = item.fillGradient?.shader
+            if (gradShader != null) {
+                fillPaint.shader = gradShader
                 fillPaint.color = Color.WHITE
                 canvas.drawPath(item.path, fillPaint)
                 fillPaint.shader = null
@@ -667,6 +1071,8 @@ class VectorPreviewView @JvmOverloads constructor(
             item.strokeColor?.let {
                 strokePaint.color = it
                 strokePaint.strokeWidth = item.strokeWidth
+                strokePaint.strokeCap = item.strokeCap
+                strokePaint.strokeJoin = item.strokeJoin
                 canvas.drawPath(item.path, strokePaint)
             }
         }
