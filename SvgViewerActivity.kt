@@ -13,6 +13,10 @@ import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import com.abd.xmlviewer.nativebridge.VTracerNative
+import java.util.concurrent.Executors
+import androidx.activity.enableEdgeToEdge
+import com.abd.xmlviewer.applyRootSystemBarsInsets
 
 class SvgViewerActivity : AppCompatActivity() {
 
@@ -20,30 +24,46 @@ class SvgViewerActivity : AppCompatActivity() {
     private lateinit var svgPreviewView: VectorPreviewView
     private var isUpdatingProgrammatically = false
 
-    private val filePickerLauncher = registerForActivityResult(
+    private var selectedImageBytes: ByteArray? = null
+    private var selectedFileName: String = "traced_vector.svg"
+    private val tracerExecutor = Executors.newSingleThreadExecutor()
+
+    private val imagePickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         uri?.let {
             try {
-                contentResolver.openInputStream(it)?.use { input ->
-                    val content = input.bufferedReader().readText()
-                    updateCodeAndPreview(content)
+                val bytes = contentResolver.openInputStream(it)?.use { input -> input.readBytes() }
+                if (bytes == null || bytes.isEmpty()) {
+                    Toast.makeText(this, "ছবি পড়া যায়নি", Toast.LENGTH_SHORT).show()
+                    return@let
                 }
+                selectedImageBytes = bytes
+                val baseName = it.lastPathSegment
+                    ?.substringAfterLast('/')
+                    ?.substringAfterLast(':')
+                    ?.substringBeforeLast('.')
+                    ?.takeIf { name -> name.isNotBlank() }
+                    ?: "traced_vector"
+                selectedFileName = "$baseName.svg"
+
+                updateCodeAndPreview("<!-- PNG/WebP লোড হয়েছে (${bytes.size} bytes)। Convert চাপুন -->")
+                Toast.makeText(this, "ছবি সিলেক্ট হয়েছে", Toast.LENGTH_SHORT).show()
             } catch (_: Throwable) {
-                Toast.makeText(this, "SVG ফাইল পড়া যায়নি", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "ছবি পড়া যায়নি", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
-    private val saveXmlLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("application/xml")
+    private val saveSvgLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("image/svg+xml")
     ) { uri: Uri? ->
         uri?.let {
             try {
                 contentResolver.openOutputStream(it)?.use { out ->
                     out.write(etSvgCode.text.toString().toByteArray(Charsets.UTF_8))
                 }
-                Toast.makeText(this, "XML ফাইল সেভ হয়েছে", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "SVG ফাইল সেভ হয়েছে", Toast.LENGTH_SHORT).show()
             } catch (_: Throwable) {
                 Toast.makeText(this, "সেভ করতে সমস্যা হয়েছে", Toast.LENGTH_SHORT).show()
             }
@@ -69,8 +89,10 @@ class SvgViewerActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_svg_viewer)
+        applyRootSystemBarsInsets(includeIme = true)
 
         val btnSvgUpload = findViewById<Button>(R.id.btnSvgUpload)
         val btnSvgClear = findViewById<Button>(R.id.btnSvgClear)
@@ -92,10 +114,11 @@ class SvgViewerActivity : AppCompatActivity() {
         }
 
         btnSvgUpload.setOnClickListener {
-            filePickerLauncher.launch(arrayOf("image/svg+xml", "text/xml", "application/xml", "*/*"))
+            imagePickerLauncher.launch(arrayOf("image/png", "image/webp"))
         }
 
         btnSvgClear.setOnClickListener {
+            selectedImageBytes = null
             updateCodeAndPreview("")
         }
 
@@ -110,13 +133,38 @@ class SvgViewerActivity : AppCompatActivity() {
         }
 
         btnSvgConvert.setOnClickListener {
-            val raw = etSvgCode.text?.toString().orEmpty()
-            try {
-                val converted = SvgToVectorConverter.convert(raw)
-                updateCodeAndPreview(converted)
-                Toast.makeText(this, "Vector Drawable-এ রূপান্তরিত হয়েছে", Toast.LENGTH_SHORT).show()
-            } catch (e: Throwable) {
-                Toast.makeText(this, e.message ?: "কনভার্ট করা যায়নি", Toast.LENGTH_SHORT).show()
+            val bytes = selectedImageBytes
+            if (bytes == null || bytes.isEmpty()) {
+                Toast.makeText(this, "আগে একটি PNG বা WebP ছবি সিলেক্ট করুন", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+
+            btnSvgConvert.isEnabled = false
+            btnSvgConvert.text = "Tracing..."
+
+            tracerExecutor.execute {
+                val svgResult = try {
+                    VTracerNative.tracePngBytesToSvg(bytes, "spline", 6).orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
+
+                runOnUiThread {
+                    btnSvgConvert.isEnabled = true
+                    btnSvgConvert.text = "Convert"
+
+                    if (svgResult.isBlank()) {
+                        Toast.makeText(this, "SVG তৈরি করা যায়নি", Toast.LENGTH_SHORT).show()
+                        return@runOnUiThread
+                    }
+                    updateCodeAndPreview(svgResult)
+                    val hasPath = svgResult.contains("<path")
+                    Toast.makeText(
+                        this,
+                        if (hasPath) "SVG তৈরি হয়েছে (path পাওয়া গেছে)" else "SVG এসেছে (fallback/খালি হতে পারে)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
         }
 
@@ -127,8 +175,8 @@ class SvgViewerActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("SVG / Vector XML", text))
-            Toast.makeText(this, "কোড কপি করা হয়েছে", Toast.LENGTH_SHORT).show()
+            clipboard.setPrimaryClip(ClipData.newPlainText("SVG", text))
+            Toast.makeText(this, "SVG কোড কপি করা হয়েছে", Toast.LENGTH_SHORT).show()
         }
 
         btnSvgSave.setOnClickListener {
@@ -137,7 +185,7 @@ class SvgViewerActivity : AppCompatActivity() {
                 Toast.makeText(this, "সেভ করার মতো কোড নেই", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            saveXmlLauncher.launch("converted_vector.xml")
+            saveSvgLauncher.launch(selectedFileName)
         }
 
         btnSvgJumpTop.setOnClickListener {
@@ -167,5 +215,10 @@ class SvgViewerActivity : AppCompatActivity() {
             }
             override fun afterTextChanged(s: Editable?) {}
         })
+    }
+
+    override fun onDestroy() {
+        tracerExecutor.shutdown()
+        super.onDestroy()
     }
 }
