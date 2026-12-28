@@ -1,32 +1,52 @@
 package com.abd.xmlviewer
 
+import android.content.Intent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
-import android.text.Editable
-import android.text.TextWatcher
-import android.text.method.ScrollingMovementMethod
+import android.provider.OpenableColumns
+import android.view.View
+import android.widget.ArrayAdapter
 import android.widget.Button
-import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.ProgressBar
+import android.widget.SeekBar
+import android.widget.Spinner
+import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import com.abd.xmlviewer.nativebridge.VTracerNative
+import java.util.Locale
 import java.util.concurrent.Executors
-import androidx.activity.enableEdgeToEdge
-import com.abd.xmlviewer.applyRootSystemBarsInsets
 
 class SvgViewerActivity : AppCompatActivity() {
 
-    private lateinit var etSvgCode: EditText
+    private lateinit var ivSourcePreview: ImageView
+    private lateinit var tvSourceInfo: TextView
+    private lateinit var tvSvgSize: TextView
+    private lateinit var pbTracing: ProgressBar
     private lateinit var svgPreviewView: VectorPreviewView
-    private var isUpdatingProgrammatically = false
+    private lateinit var spTracerMode: Spinner
+    private lateinit var sbColorPrecision: SeekBar
+    private lateinit var tvPrecisionLabel: TextView
 
     private var selectedImageBytes: ByteArray? = null
     private var selectedFileName: String = "traced_vector.svg"
+    private var lastGeneratedSvg: String? = null
+    private var previewBitmap: Bitmap? = null
+
     private val tracerExecutor = Executors.newSingleThreadExecutor()
+
+    @Volatile
+    private var isActivityDestroyed = false
 
     private val imagePickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -38,17 +58,22 @@ class SvgViewerActivity : AppCompatActivity() {
                     Toast.makeText(this, "ছবি পড়া যায়নি", Toast.LENGTH_SHORT).show()
                     return@let
                 }
-                selectedImageBytes = bytes
-                val baseName = it.lastPathSegment
-                    ?.substringAfterLast('/')
-                    ?.substringAfterLast(':')
-                    ?.substringBeforeLast('.')
-                    ?.takeIf { name -> name.isNotBlank() }
-                    ?: "traced_vector"
-                selectedFileName = "$baseName.svg"
 
-                updateCodeAndPreview("<!-- PNG/WebP লোড হয়েছে (${bytes.size} bytes)। Convert চাপুন -->")
+                val displayName = queryDisplayName(it)
+                    ?: it.lastPathSegment
+                        ?.substringAfterLast('/')
+                        ?.substringAfterLast(':')
+                        ?.takeIf { name -> name.isNotBlank() }
+                    ?: "image"
+
+                val baseName = displayName.substringBeforeLast('.').ifBlank { "traced_vector" }
+                selectedFileName = "$baseName.svg"
+                selectedImageBytes = bytes
+
+                setSourcePreview(bytes, displayName)
                 Toast.makeText(this, "ছবি সিলেক্ট হয়েছে", Toast.LENGTH_SHORT).show()
+            } catch (_: OutOfMemoryError) {
+                Toast.makeText(this, "ছবিটি অনেক বড়", Toast.LENGTH_LONG).show()
             } catch (_: Throwable) {
                 Toast.makeText(this, "ছবি পড়া যায়নি", Toast.LENGTH_SHORT).show()
             }
@@ -58,27 +83,104 @@ class SvgViewerActivity : AppCompatActivity() {
     private val saveSvgLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("image/svg+xml")
     ) { uri: Uri? ->
-        uri?.let {
-            try {
-                contentResolver.openOutputStream(it)?.use { out ->
-                    out.write(etSvgCode.text.toString().toByteArray(Charsets.UTF_8))
-                }
-                Toast.makeText(this, "SVG ফাইল সেভ হয়েছে", Toast.LENGTH_SHORT).show()
-            } catch (_: Throwable) {
-                Toast.makeText(this, "সেভ করতে সমস্যা হয়েছে", Toast.LENGTH_SHORT).show()
+        val svgText = lastGeneratedSvg
+        if (uri == null || svgText.isNullOrBlank()) return@registerForActivityResult
+        try {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(svgText.toByteArray(Charsets.UTF_8))
             }
+            Toast.makeText(this, "SVG ফাইল সেভ হয়েছে", Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+            Toast.makeText(this, "সেভ করতে সমস্যা হয়েছে", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun updateCodeAndPreview(text: String) {
-        isUpdatingProgrammatically = true
-        etSvgCode.setText(text)
-        etSvgCode.setSelection(0)
-        etSvgCode.scrollTo(0, 0)
-        isUpdatingProgrammatically = false
-        svgPreviewView.post {
-            svgPreviewView.renderVectorXml(text)
+    private fun queryDisplayName(uri: Uri): String? {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) return cursor.getString(idx)
+                }
+            }
+        return null
+    }
+
+    private fun formatSize(bytes: Int): String {
+        val kb = bytes / 1024.0
+        return if (kb >= 1024.0) {
+            String.format(Locale.US, "%.2f MB", kb / 1024.0)
+        } else {
+            String.format(Locale.US, "%.1f KB", kb)
         }
+    }
+
+    private fun updateSvgSizeLabel(svg: String?) {
+        if (svg.isNullOrBlank()) {
+            tvSvgSize.text = "SVG সাইজ: —"
+            return
+        }
+        val bytes = svg.toByteArray(Charsets.UTF_8).size
+        tvSvgSize.text = "SVG সাইজ: ${formatSize(bytes)}"
+    }
+
+    private fun setSourcePreview(bytes: ByteArray, fileName: String) {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+
+        val maxSide = 1024
+        var sample = 1
+        while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) {
+            sample *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+
+        ivSourcePreview.setImageBitmap(decoded)
+        previewBitmap?.let { old ->
+            if (old !== decoded && !old.isRecycled) old.recycle()
+        }
+        previewBitmap = decoded
+
+        tvSourceInfo.text = "$fileName • ${formatSize(bytes.size)}"
+    }
+
+    private fun clearSourcePreview() {
+        selectedImageBytes = null
+        ivSourcePreview.setImageDrawable(null)
+        previewBitmap?.let { if (!it.isRecycled) it.recycle() }
+        previewBitmap = null
+        tvSourceInfo.text = "কোনো PNG/WebP সিলেক্ট করা হয়নি"
+    }
+
+    private fun startTracingProgress() {
+        pbTracing.animate().cancel()
+        pbTracing.alpha = 0.45f
+        pbTracing.visibility = View.VISIBLE
+        pbTracing.animate()
+            .alpha(1f)
+            .setDuration(600L)
+            .withEndAction {
+                if (!isActivityDestroyed && pbTracing.visibility == View.VISIBLE) {
+                    pbTracing.animate()
+                        .alpha(0.45f)
+                        .setDuration(600L)
+                        .withEndAction {
+                            if (!isActivityDestroyed && pbTracing.visibility == View.VISIBLE) {
+                                startTracingProgress()
+                            }
+                        }
+                        .start()
+                }
+            }
+            .start()
+    }
+
+    private fun stopTracingProgress() {
+        pbTracing.animate().cancel()
+        pbTracing.alpha = 1f
+        pbTracing.visibility = View.GONE
     }
 
     private fun getClipboardText(): String? {
@@ -94,22 +196,77 @@ class SvgViewerActivity : AppCompatActivity() {
         setContentView(R.layout.activity_svg_viewer)
         applyRootSystemBarsInsets(includeIme = true)
 
+        val checkerboardContainer = findViewById<FrameLayout>(R.id.checkerboardContainer)
+        val btnToggleCheckerboard = findViewById<ImageButton>(R.id.btnToggleCheckerboard)
+
+        val checkerboardDrawable = CheckerboardDrawable(
+            context = this,
+            cellSizeDp = 10f,
+            isDarkMode = false
+        )
+        checkerboardContainer.background = checkerboardDrawable
+
+        fun updateCheckerboardIcon(isDark: Boolean) {
+            btnToggleCheckerboard.setImageResource(R.drawable.sun_moon)
+            btnToggleCheckerboard.rotation = if (isDark) 0f else 180f
+        }
+        updateCheckerboardIcon(checkerboardDrawable.isDarkMode())
+
+        btnToggleCheckerboard.setOnClickListener {
+            val nextDarkMode = !checkerboardDrawable.isDarkMode()
+            checkerboardDrawable.setDarkMode(nextDarkMode)
+            updateCheckerboardIcon(nextDarkMode)
+        }
+
         val btnSvgUpload = findViewById<Button>(R.id.btnSvgUpload)
         val btnSvgClear = findViewById<Button>(R.id.btnSvgClear)
         val btnSvgPaste = findViewById<Button>(R.id.btnSvgPaste)
         val btnSvgConvert = findViewById<Button>(R.id.btnSvgConvert)
         val btnSvgCopy = findViewById<Button>(R.id.btnSvgCopy)
         val btnSvgSave = findViewById<Button>(R.id.btnSvgSave)
-        val btnSvgJumpTop = findViewById<Button>(R.id.btnSvgJumpTop)
-        val btnSvgJumpBottom = findViewById<Button>(R.id.btnSvgJumpBottom)
 
-        etSvgCode = findViewById(R.id.etSvgCode)
+        ivSourcePreview = findViewById(R.id.ivSourcePreview)
+        tvSourceInfo = findViewById(R.id.tvSourceInfo)
+        tvSvgSize = findViewById(R.id.tvSvgSize)
+        pbTracing = findViewById(R.id.pbTracing)
         svgPreviewView = findViewById(R.id.svgPreviewView)
-        etSvgCode.movementMethod = ScrollingMovementMethod.getInstance()
+        spTracerMode = findViewById(R.id.spTracerMode)
+        sbColorPrecision = findViewById(R.id.sbColorPrecision)
+        tvPrecisionLabel = findViewById(R.id.tvPrecisionLabel)
+
+        findViewById<ImageButton>(R.id.btnZoomIn).setOnClickListener { svgPreviewView.zoomIn() }
+        findViewById<ImageButton>(R.id.btnZoomOut).setOnClickListener { svgPreviewView.zoomOut() }
+        findViewById<ImageButton>(R.id.btnZoomReset).setOnClickListener { svgPreviewView.resetZoom() }
+
+        findViewById<ImageButton>(R.id.btnHome).setOnClickListener {
+                    startActivity(Intent(this, MainActivity::class.java))}
+
+        btnSvgSave.text = "সেভ SVG"
+        updateSvgSizeLabel(null)
+
+        val modes = listOf("spline", "bw")
+        spTracerMode.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, modes)
+        spTracerMode.setSelection(0)
+
+        sbColorPrecision.min = 1
+        sbColorPrecision.progress = 6
+        tvPrecisionLabel.text = "Precision: 6"
+        sbColorPrecision.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val value = progress.coerceIn(1, 10)
+                tvPrecisionLabel.text = "Precision: $value"
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
 
         intent?.getStringExtra("EXTRA_SVG_CODE")?.let { initialCode ->
             if (initialCode.isNotBlank()) {
-                updateCodeAndPreview(initialCode)
+                lastGeneratedSvg = initialCode
+                updateSvgSizeLabel(initialCode)
+                svgPreviewView.post {
+                    if (!isActivityDestroyed) svgPreviewView.renderVectorXml(initialCode)
+                }
             }
         }
 
@@ -118,8 +275,10 @@ class SvgViewerActivity : AppCompatActivity() {
         }
 
         btnSvgClear.setOnClickListener {
-            selectedImageBytes = null
-            updateCodeAndPreview("")
+            clearSourcePreview()
+            lastGeneratedSvg = null
+            updateSvgSizeLabel(null)
+            svgPreviewView.renderVectorXml("")
         }
 
         btnSvgPaste.setOnClickListener {
@@ -128,7 +287,9 @@ class SvgViewerActivity : AppCompatActivity() {
                 Toast.makeText(this, "ক্লিপবোর্ডে কোনো SVG কোড নেই", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            updateCodeAndPreview(pasted)
+            lastGeneratedSvg = pasted
+            updateSvgSizeLabel(pasted)
+            svgPreviewView.renderVectorXml(pasted)
             Toast.makeText(this, "SVG কোড পেস্ট করা হয়েছে", Toast.LENGTH_SHORT).show()
         }
 
@@ -139,86 +300,91 @@ class SvgViewerActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
+            val selectedMode = spTracerMode.selectedItem?.toString() ?: "spline"
+            val selectedPrecision = sbColorPrecision.progress.coerceIn(1, 10)
+
             btnSvgConvert.isEnabled = false
             btnSvgConvert.text = "Tracing..."
+            startTracingProgress()
 
             tracerExecutor.execute {
                 val svgResult = try {
-                    VTracerNative.tracePngBytesToSvg(bytes, "spline", 6).orEmpty()
+                    VTracerNative.tracePngBytesToSvg(bytes, selectedMode, selectedPrecision).orEmpty()
                 } catch (_: Throwable) {
                     ""
                 }
 
                 runOnUiThread {
+                    if (isActivityDestroyed) return@runOnUiThread
+                    stopTracingProgress()
                     btnSvgConvert.isEnabled = true
-                    btnSvgConvert.text = "Convert"
+                    btnSvgConvert.text = "to SVG"
 
                     if (svgResult.isBlank()) {
                         Toast.makeText(this, "SVG তৈরি করা যায়নি", Toast.LENGTH_SHORT).show()
                         return@runOnUiThread
                     }
-                    updateCodeAndPreview(svgResult)
-                    val hasPath = svgResult.contains("<path")
-                    Toast.makeText(
-                        this,
-                        if (hasPath) "SVG তৈরি হয়েছে (path পাওয়া গেছে)" else "SVG এসেছে (fallback/খালি হতে পারে)",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    lastGeneratedSvg = svgResult
+                    updateSvgSizeLabel(svgResult)
+                    svgPreviewView.renderVectorXml(svgResult)
+                    Toast.makeText(this, "SVG তৈরি হয়েছে ($selectedMode, p=$selectedPrecision)", Toast.LENGTH_SHORT).show()
                 }
             }
         }
 
         btnSvgCopy.setOnClickListener {
-            val text = etSvgCode.text?.toString().orEmpty()
+            val text = lastGeneratedSvg.orEmpty()
             if (text.isBlank()) {
-                Toast.makeText(this, "কপি করার মতো কোড নেই", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "কপি করার মতো SVG কোড নেই", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("SVG", text))
-            Toast.makeText(this, "SVG কোড কপি করা হয়েছে", Toast.LENGTH_SHORT).show()
+
+            val byteSize = text.toByteArray(Charsets.UTF_8).size
+            val maxClipboardBytes = 900 * 1024
+
+            if (byteSize > maxClipboardBytes) {
+                Toast.makeText(
+                    this,
+                    "SVG সাইজ ${formatSize(byteSize)} — ক্লিপবোর্ডে নাও ধরতে পারে, 'সেভ SVG' খুলছি।",
+                    Toast.LENGTH_LONG
+                ).show()
+                saveSvgLauncher.launch(selectedFileName)
+                return@setOnClickListener
+            }
+
+            try {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("SVG", text))
+                Toast.makeText(this, "SVG কপি হয়েছে (${formatSize(byteSize)})", Toast.LENGTH_SHORT).show()
+            } catch (_: Throwable) {
+                Toast.makeText(
+                    this,
+                    "কপি করা যায়নি (${formatSize(byteSize)}), 'সেভ SVG' খুলছি।",
+                    Toast.LENGTH_LONG
+                ).show()
+                saveSvgLauncher.launch(selectedFileName)
+            }
         }
 
         btnSvgSave.setOnClickListener {
-            val text = etSvgCode.text?.toString().orEmpty()
+            val text = lastGeneratedSvg.orEmpty()
             if (text.isBlank()) {
-                Toast.makeText(this, "সেভ করার মতো কোড নেই", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "সেভ করার মতো SVG কোড নেই", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             saveSvgLauncher.launch(selectedFileName)
         }
-
-        btnSvgJumpTop.setOnClickListener {
-            etSvgCode.requestFocus()
-            etSvgCode.setSelection(0)
-            etSvgCode.scrollTo(0, 0)
-        }
-
-        btnSvgJumpBottom.setOnClickListener {
-            etSvgCode.requestFocus()
-            val len = etSvgCode.text?.length ?: 0
-            etSvgCode.setSelection(len)
-            val layout = etSvgCode.layout
-            if (layout != null) {
-                val scrollY = (layout.height - etSvgCode.height + etSvgCode.paddingTop + etSvgCode.paddingBottom)
-                    .coerceAtLeast(0)
-                etSvgCode.scrollTo(0, scrollY)
-            }
-        }
-
-        etSvgCode.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                if (!isUpdatingProgrammatically) {
-                    svgPreviewView.renderVectorXml(s?.toString().orEmpty())
-                }
-            }
-            override fun afterTextChanged(s: Editable?) {}
-        })
     }
 
     override fun onDestroy() {
-        tracerExecutor.shutdown()
+        isActivityDestroyed = true
+        stopTracingProgress()
+        selectedImageBytes = null
+        lastGeneratedSvg = null
+        ivSourcePreview.setImageDrawable(null)
+        previewBitmap?.let { if (!it.isRecycled) it.recycle() }
+        previewBitmap = null
+        tracerExecutor.shutdownNow()
         super.onDestroy()
     }
 }
