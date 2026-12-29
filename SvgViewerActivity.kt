@@ -1,9 +1,9 @@
 package com.abd.xmlviewer
 
-import android.content.Intent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -24,10 +24,15 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import com.abd.xmlviewer.nativebridge.VTracerNative
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 
 class SvgViewerActivity : AppCompatActivity() {
+
+    companion object {
+        const val EXTRA_IMAGE_URI = "extra_image_uri"
+    }
 
     private lateinit var ivSourcePreview: ImageView
     private lateinit var tvSourceInfo: TextView
@@ -51,33 +56,7 @@ class SvgViewerActivity : AppCompatActivity() {
     private val imagePickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        uri?.let {
-            try {
-                val bytes = contentResolver.openInputStream(it)?.use { input -> input.readBytes() }
-                if (bytes == null || bytes.isEmpty()) {
-                    Toast.makeText(this, "ছবি পড়া যায়নি", Toast.LENGTH_SHORT).show()
-                    return@let
-                }
-
-                val displayName = queryDisplayName(it)
-                    ?: it.lastPathSegment
-                        ?.substringAfterLast('/')
-                        ?.substringAfterLast(':')
-                        ?.takeIf { name -> name.isNotBlank() }
-                    ?: "image"
-
-                val baseName = displayName.substringBeforeLast('.').ifBlank { "traced_vector" }
-                selectedFileName = "$baseName.svg"
-                selectedImageBytes = bytes
-
-                setSourcePreview(bytes, displayName)
-                Toast.makeText(this, "ছবি সিলেক্ট হয়েছে", Toast.LENGTH_SHORT).show()
-            } catch (_: OutOfMemoryError) {
-                Toast.makeText(this, "ছবিটি অনেক বড়", Toast.LENGTH_LONG).show()
-            } catch (_: Throwable) {
-                Toast.makeText(this, "ছবি পড়া যায়নি", Toast.LENGTH_SHORT).show()
-            }
-        }
+        uri?.let { loadImageFromUri(it, defaultBaseName = "image", showSuccessToast = true) }
     }
 
     private val saveSvgLauncher = registerForActivityResult(
@@ -92,6 +71,48 @@ class SvgViewerActivity : AppCompatActivity() {
             Toast.makeText(this, "SVG ফাইল সেভ হয়েছে", Toast.LENGTH_SHORT).show()
         } catch (_: Throwable) {
             Toast.makeText(this, "সেভ করতে সমস্যা হয়েছে", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openInputStreamForUri(uri: Uri) = when (uri.scheme) {
+        "file" -> uri.path?.let { File(it).inputStream() }
+        else -> contentResolver.openInputStream(uri)
+    }
+
+    private fun loadImageFromUri(
+        uri: Uri,
+        defaultBaseName: String = "image",
+        showSuccessToast: Boolean = false
+    ) {
+        try {
+            val bytes = openInputStreamForUri(uri)?.use { input -> input.readBytes() }
+            if (bytes == null || bytes.isEmpty()) {
+                Toast.makeText(this, "ছবি পড়া যায়নি", Toast.LENGTH_SHORT).show()
+                return
+            }
+
+            val displayName = if (uri.scheme == "content") {
+                queryDisplayName(uri)
+            } else {
+                null
+            } ?: uri.lastPathSegment
+                ?.substringAfterLast('/')
+                ?.substringAfterLast(':')
+                ?.takeIf { name -> name.isNotBlank() }
+                ?: defaultBaseName
+
+            val baseName = displayName.substringBeforeLast('.').ifBlank { "traced_vector" }
+            selectedFileName = "$baseName.svg"
+            selectedImageBytes = bytes
+
+            setSourcePreview(bytes, displayName)
+            if (showSuccessToast) {
+                Toast.makeText(this, "ছবি সিলেক্ট হয়েছে", Toast.LENGTH_SHORT).show()
+            }
+        } catch (_: OutOfMemoryError) {
+            Toast.makeText(this, "ছবিটি অনেক বড়", Toast.LENGTH_LONG).show()
+        } catch (_: Throwable) {
+            Toast.makeText(this, "ছবি পড়া যায়নি", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -154,6 +175,15 @@ class SvgViewerActivity : AppCompatActivity() {
         tvSourceInfo.text = "কোনো PNG/WebP সিলেক্ট করা হয়নি"
     }
 
+    private fun normalizeColorPrecisionForTrace(rawPrecision: Int, mode: String): Int {
+        if (mode == "bw") return rawPrecision.coerceIn(1, 10)
+        return when (rawPrecision) {
+            in Int.MIN_VALUE..2 -> 3
+            in 3..8 -> rawPrecision
+            else -> 8
+        }
+    }
+
     private fun startTracingProgress() {
         pbTracing.animate().cancel()
         pbTracing.alpha = 0.45f
@@ -189,12 +219,51 @@ class SvgViewerActivity : AppCompatActivity() {
         if (clip.itemCount == 0) return null
         return clip.getItemAt(0).coerceToText(this)?.toString()
     }
+    private fun writeSvgToCache(svgText: String): Uri? {
+    return try {
+        val dir = File(cacheDir, "svg_handoff").apply { mkdirs() }
+        val file = File(dir, "traced_latest.svg")
+        file.writeText(svgText, Charsets.UTF_8)
+        Uri.fromFile(file)
+    } catch (_: Throwable) {
+        null }
+    }
+
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_svg_viewer)
         applyRootSystemBarsInsets(includeIme = true)
+        //
+        val btnConvertToVector = findViewById<ImageButton>(R.id.btnConvertToVector)
+        btnConvertToVector.setOnClickListener {
+            val svgText = lastGeneratedSvg.orEmpty()
+            if (svgText.isBlank()) {
+                Toast.makeText(this, "আগে SVG তৈরি বা লোড করুন", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+        
+            val intent = Intent(this, VectorDrawableActivity::class.java)
+            val byteSize = svgText.toByteArray(Charsets.UTF_8).size
+            val maxIntentBytes = 400 * 1024
+        
+            if (byteSize > maxIntentBytes) {
+                val uri = writeSvgToCache(svgText)
+                if (uri != null) {
+                    intent.putExtra(VectorDrawableActivity.EXTRA_SVG_URI, uri.toString())
+                } else {
+                    Toast.makeText(this, "SVG ফাইল প্রস্তুত করা যায়নি", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+            } else {
+                intent.putExtra(VectorDrawableActivity.EXTRA_SVG_CODE, svgText)
+            }
+        
+            startActivity(intent)
+        }
+        
+        //
 
         val checkerboardContainer = findViewById<FrameLayout>(R.id.checkerboardContainer)
         val btnToggleCheckerboard = findViewById<ImageButton>(R.id.btnToggleCheckerboard)
@@ -239,7 +308,8 @@ class SvgViewerActivity : AppCompatActivity() {
         findViewById<ImageButton>(R.id.btnZoomReset).setOnClickListener { svgPreviewView.resetZoom() }
 
         findViewById<ImageButton>(R.id.btnHome).setOnClickListener {
-                    startActivity(Intent(this, MainActivity::class.java))}
+            startActivity(Intent(this, MainActivity::class.java))
+        }
 
         btnSvgSave.text = "সেভ SVG"
         updateSvgSizeLabel(null)
@@ -267,6 +337,17 @@ class SvgViewerActivity : AppCompatActivity() {
                 svgPreviewView.post {
                     if (!isActivityDestroyed) svgPreviewView.renderVectorXml(initialCode)
                 }
+            }
+        }
+
+        intent?.getStringExtra(EXTRA_IMAGE_URI)?.let { rawUri ->
+            if (rawUri.isNotBlank()) {
+                val uri = Uri.parse(rawUri)
+                loadImageFromUri(
+                    uri = uri,
+                    defaultBaseName = "cutout_for_svg.png",
+                    showSuccessToast = false
+                )
             }
         }
 
@@ -301,7 +382,8 @@ class SvgViewerActivity : AppCompatActivity() {
             }
 
             val selectedMode = spTracerMode.selectedItem?.toString() ?: "spline"
-            val selectedPrecision = sbColorPrecision.progress.coerceIn(1, 10)
+            val rawPrecision = sbColorPrecision.progress.coerceIn(1, 10)
+            val effectivePrecision = normalizeColorPrecisionForTrace(rawPrecision, selectedMode)
 
             btnSvgConvert.isEnabled = false
             btnSvgConvert.text = "Tracing..."
@@ -309,7 +391,7 @@ class SvgViewerActivity : AppCompatActivity() {
 
             tracerExecutor.execute {
                 val svgResult = try {
-                    VTracerNative.tracePngBytesToSvg(bytes, selectedMode, selectedPrecision).orEmpty()
+                    VTracerNative.tracePngBytesToSvg(bytes, selectedMode, effectivePrecision).orEmpty()
                 } catch (_: Throwable) {
                     ""
                 }
@@ -327,7 +409,11 @@ class SvgViewerActivity : AppCompatActivity() {
                     lastGeneratedSvg = svgResult
                     updateSvgSizeLabel(svgResult)
                     svgPreviewView.renderVectorXml(svgResult)
-                    Toast.makeText(this, "SVG তৈরি হয়েছে ($selectedMode, p=$selectedPrecision)", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        this,
+                        "SVG তৈরি হয়েছে ($selectedMode, p=$effectivePrecision)",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
         }
