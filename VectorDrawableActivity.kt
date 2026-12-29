@@ -1,5 +1,6 @@
 package com.abd.xmlviewer
 
+import android.content.Intent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -7,7 +8,6 @@ import android.net.Uri
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
-import android.text.method.ScrollingMovementMethod
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -15,12 +15,18 @@ import android.widget.ImageButton
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.activity.enableEdgeToEdge
+import com.abd.xmlviewer.applyRootSystemBarsInsets
 
 class VectorDrawableActivity : AppCompatActivity() {
 
     private lateinit var etXmlCode: EditText
     private lateinit var vectorPreviewView: VectorPreviewView
     private var isUpdatingProgrammatically = false
+    private var previousSvgCode: String? = null
+    private var activeLargeXmlContent: String? = null
+
+    private val maxEditorChars = 120_000
 
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -29,9 +35,11 @@ class VectorDrawableActivity : AppCompatActivity() {
             try {
                 contentResolver.openInputStream(it)?.use { input ->
                     val content = input.bufferedReader().readText()
-                    setEditorTextSafe(content)
-                    vectorPreviewView.renderVectorXml(content)
+                    previousSvgCode = null
+                    loadXmlIntoViewAndEditor(content)
                 }
+            } catch (_: OutOfMemoryError) {
+                Toast.makeText(this, "ফাইলটি অনেক বড় (মেমোরি সীমা ছাড়িয়েছে)", Toast.LENGTH_LONG).show()
             } catch (_: Throwable) {
                 Toast.makeText(this, "ফাইল পড়া যায়নি", Toast.LENGTH_SHORT).show()
             }
@@ -43,14 +51,28 @@ class VectorDrawableActivity : AppCompatActivity() {
     ) { uri: Uri? ->
         uri?.let {
             try {
+                val contentToSave = activeLargeXmlContent ?: etXmlCode.text.toString()
                 contentResolver.openOutputStream(it)?.use { out ->
-                    out.write(etXmlCode.text.toString().toByteArray(Charsets.UTF_8))
+                    out.write(contentToSave.toByteArray(Charsets.UTF_8))
                 }
                 Toast.makeText(this, "XML ফাইল সেভ হয়েছে", Toast.LENGTH_SHORT).show()
             } catch (_: Throwable) {
                 Toast.makeText(this, "সেভ করতে সমস্যা হয়েছে", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    private fun loadXmlIntoViewAndEditor(content: String) {
+        if (content.length > maxEditorChars) {
+            activeLargeXmlContent = content
+            val kb = (content.length / 1024).coerceAtLeast(1)
+            setEditorTextSafe("<!-- বড় ফাইল ($kb KB): প্রিভিউ লোড করা হয়েছে -->")
+            Toast.makeText(this, "বড় ফাইল ($kb KB) প্রিভিউতে লোড হয়েছে", Toast.LENGTH_SHORT).show()
+        } else {
+            activeLargeXmlContent = null
+            setEditorTextSafe(content)
+        }
+        vectorPreviewView.renderVectorXml(content)
     }
 
     private fun setEditorTextSafe(text: String) {
@@ -67,10 +89,12 @@ class VectorDrawableActivity : AppCompatActivity() {
         if (clip.itemCount == 0) return null
         return clip.getItemAt(0).coerceToText(this)?.toString()
     }
-
+//শুরু
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_vector_drawable)
+        applyRootSystemBarsInsets(includeIme = true)
 
         val checkerboardContainer = findViewById<FrameLayout>(R.id.checkerboardContainer)
         val btnToggleCheckerboard = findViewById<ImageButton>(R.id.btnToggleCheckerboard)
@@ -100,21 +124,51 @@ class VectorDrawableActivity : AppCompatActivity() {
         val btnClear = findViewById<Button>(R.id.btnClear)
         val btnPasteCode = findViewById<Button>(R.id.btnPasteCode)
         val btnConvertSvg = findViewById<Button>(R.id.btnConvertSvg)
+        val btnUndoConvert = findViewById<ImageButton>(R.id.btnUndoConvert)
         val btnCopyCode = findViewById<Button>(R.id.btnCopyCode)
         val btnSaveXml = findViewById<Button>(R.id.btnSaveXml)
         val btnJumpTop = findViewById<Button>(R.id.btnJumpTop)
         val btnJumpBottom = findViewById<Button>(R.id.btnJumpBottom)
 
+        findViewById<ImageButton>(R.id.btnHome).setOnClickListener {
+            startActivity(Intent(this, MainActivity::class.java))
+        }
+
         etXmlCode = findViewById(R.id.etXmlCode)
         vectorPreviewView = findViewById(R.id.vectorPreviewView)
 
-        etXmlCode.movementMethod = ScrollingMovementMethod.getInstance()
+        val btnZoomIn = findViewById<ImageButton>(R.id.btnZoomIn)
+        val btnZoomOut = findViewById<ImageButton>(R.id.btnZoomOut)
+        val btnZoomReset = findViewById<ImageButton>(R.id.btnZoomReset)
+
+        btnZoomIn.setOnClickListener {
+            vectorPreviewView.zoomIn()
+        }
+
+        btnZoomOut.setOnClickListener {
+            vectorPreviewView.zoomOut()
+        }
+
+        btnZoomReset.setOnClickListener {
+            vectorPreviewView.resetZoom()
+        }
+
+        fun syncUndoButtonState() {
+            val hasUndo = !previousSvgCode.isNullOrEmpty()
+            btnUndoConvert.isEnabled = hasUndo
+            btnUndoConvert.alpha = if (hasUndo) 1.0f else 0.45f
+        }
+
+        syncUndoButtonState()
 
         btnUploadXml.setOnClickListener {
             filePickerLauncher.launch(arrayOf("text/xml", "application/xml", "image/svg+xml", "*/*"))
         }
 
         btnClear.setOnClickListener {
+            previousSvgCode = null
+            activeLargeXmlContent = null
+            syncUndoButtonState()
             setEditorTextSafe("")
             vectorPreviewView.renderVectorXml("")
         }
@@ -125,25 +179,45 @@ class VectorDrawableActivity : AppCompatActivity() {
                 Toast.makeText(this, "ক্লিপবোর্ডে কোনো কোড নেই", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            setEditorTextSafe(pasted)
-            vectorPreviewView.renderVectorXml(pasted)
+            previousSvgCode = null
+            syncUndoButtonState()
+            loadXmlIntoViewAndEditor(pasted)
             Toast.makeText(this, "কোড পেস্ট করা হয়েছে", Toast.LENGTH_SHORT).show()
         }
 
         btnConvertSvg.setOnClickListener {
-            val raw = etXmlCode.text?.toString().orEmpty()
+            val raw = activeLargeXmlContent ?: etXmlCode.text?.toString().orEmpty()
+            if (raw.isBlank()) {
+                Toast.makeText(this, "কনভার্ট করার মতো কোড নেই", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             try {
                 val convertedVector = SvgToVectorConverter.convert(raw)
-                setEditorTextSafe(convertedVector)
-                vectorPreviewView.renderVectorXml(convertedVector)
+                previousSvgCode = raw
+                syncUndoButtonState()
+                loadXmlIntoViewAndEditor(convertedVector)
                 Toast.makeText(this, "Vector Drawable-এ রূপান্তরিত হয়েছে", Toast.LENGTH_SHORT).show()
+            } catch (_: OutOfMemoryError) {
+                Toast.makeText(this, "ফাইলটি অনেক বড়, কনভার্ট করা যায়নি", Toast.LENGTH_LONG).show()
             } catch (e: Throwable) {
                 Toast.makeText(this, e.message ?: "কনভার্ট করা যায়নি", Toast.LENGTH_SHORT).show()
             }
         }
 
+        btnUndoConvert.setOnClickListener {
+            val oldSvg = previousSvgCode
+            if (oldSvg.isNullOrEmpty()) {
+                Toast.makeText(this, "ফিরে যাওয়ার মতো আগের SVG নেই", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            previousSvgCode = null
+            syncUndoButtonState()
+            loadXmlIntoViewAndEditor(oldSvg)
+            Toast.makeText(this, "আগের SVG কোডে ফিরে যাওয়া হয়েছে", Toast.LENGTH_SHORT).show()
+        }
+
         btnCopyCode.setOnClickListener {
-            val text = etXmlCode.text?.toString().orEmpty()
+            val text = activeLargeXmlContent ?: etXmlCode.text?.toString().orEmpty()
             if (text.isBlank()) {
                 Toast.makeText(this, "কপি করার মতো কোড নেই", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
@@ -154,7 +228,7 @@ class VectorDrawableActivity : AppCompatActivity() {
         }
 
         btnSaveXml.setOnClickListener {
-            val text = etXmlCode.text?.toString().orEmpty()
+            val text = activeLargeXmlContent ?: etXmlCode.text?.toString().orEmpty()
             if (text.isBlank()) {
                 Toast.makeText(this, "সেভ করার মতো কোড নেই", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
@@ -184,6 +258,7 @@ class VectorDrawableActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 if (!isUpdatingProgrammatically) {
+                    activeLargeXmlContent = null
                     vectorPreviewView.renderVectorXml(s?.toString().orEmpty())
                 }
             }
